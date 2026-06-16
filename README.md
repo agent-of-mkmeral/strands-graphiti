@@ -4,59 +4,158 @@
       <img src="https://strandsagents.com/latest/assets/logo-github.svg" alt="Strands Agents" width="55px" height="105px">
     </a>
   </div>
-  <h1>Strands Agents Extension Template</h1>
-  <h2>Build and publish custom components for Strands Agents.</h2>
+  <h1>strands-graphiti</h1>
+  <h2>A Graphiti temporal knowledge-graph <code>MemoryStore</code> for Strands Agents.</h2>
   <p>
-    <a href="https://strandsagents.com/">Documentation</a> ◆
+    <a href="https://strandsagents.com/">Strands Docs</a> ◆
     <a href="https://github.com/strands-agents/sdk-python">Python SDK</a> ◆
-    <a href="https://github.com/strands-agents/sdk-typescript">TypeScript SDK</a> ◆
-    <a href="https://github.com/strands-agents/tools">Tools</a> ◆
+    <a href="https://github.com/getzep/graphiti">Graphiti</a> ◆
     <a href="https://strandsagents.com/latest/community/community-packages/">Community Packages</a>
   </p>
 </div>
 
-This monorepo contains starter templates for building custom Strands Agents extensions in two languages. Each template gives you skeletons for the major extension points, an interactive setup script that customizes the project for your package, and CI/publish workflows wired up to PyPI or npm.
+`strands-graphiti` provides **`GraphitiMemoryStore`**, an implementation of the
+Strands `MemoryStore` contract backed by [Graphiti](https://github.com/getzep/graphiti)
+(Apache-2.0) — a **bi-temporal knowledge-graph** memory layer. It maps Graphiti's
+hybrid (vector + keyword) search onto `MemoryStore.search()` and Graphiti's
+episode ingestion onto `MemoryStore.add()` / `add_messages()`, preserving the
+bi-temporal model (`valid_at` / `invalid_at` / `created_at` / `expired_at`) in
+each entry's metadata.
 
-| Language   | Directory                  | Package registry | SDK                                                      |
-|------------|----------------------------|------------------|----------------------------------------------------------|
-| Python     | [`python/`](./python)      | PyPI             | [`strands-agents`](https://pypi.org/project/strands-agents/) |
-| TypeScript | [`typescript/`](./typescript) | npm           | [`@strands-agents/sdk`](https://www.npmjs.com/package/@strands-agents/sdk) |
+> [!IMPORTANT]
+> **Copy, read, and review before production.** This is a community package, not
+> an official Strands component. Treat it as a starting point: read the source,
+> understand how it talks to your graph backend, and adapt it to your security,
+> tenancy, and cost requirements before relying on it.
 
-## Getting started
+## Installation
 
-1. Click **Use this template** on GitHub to create your own repository.
-2. Clone it locally and decide which language you're targeting.
-3. Open the corresponding subdirectory and follow its README:
-   - Python → [`python/README.md`](./python/README.md)
-   - TypeScript → [`typescript/README.md`](./typescript/README.md)
+```bash
+pip install "strands-graphiti[graphiti]"
+```
 
-You can keep both subprojects in the same repo if your package ships SDKs in both languages, or delete the directory you don't need.
+`graphiti-core` is an **optional** dependency declared under the `graphiti`
+extra. Installing it bare (`pip install strands-graphiti`) lets you import the
+package and run your own tests, but you must install the extra to actually talk
+to a graph.
 
-## What's in each template
+### Backend requirement
 
-Both templates expose the same five Strands extension points so you can pick whichever fits your use case:
+Graphiti needs a backing graph database — **Neo4j**, **FalkorDB**, or **Kuzu** —
+plus an embedding/LLM provider for entity extraction. See the
+[Graphiti quickstart](https://github.com/getzep/graphiti#quick-start) for setup.
+`strands-graphiti` itself never starts a database; you inject a configured
+Graphiti client (or build one via `from_connection`).
 
-| Component            | Purpose                                                |
-|----------------------|--------------------------------------------------------|
-| Tool                 | Add capabilities to agents using the `tool` primitive  |
-| Model provider       | Integrate custom LLM APIs                              |
-| Plugin               | Bundle hooks and tools into a composable package       |
-| Session manager      | Persist conversations across restarts                  |
-| Conversation manager | Control context window and message history            |
+## Usage
 
-The interactive setup script in each subdirectory removes the components you don't select, renames everything to your package name, and wires up `pyproject.toml` / `package.json` accordingly.
+```python
+import asyncio
 
-## Releases and tags
+from graphiti_core import Graphiti
+from strands_graphiti import GraphitiMemoryStore
 
-Releases are scoped per language so the two halves of this monorepo can ship independently:
 
-| Tag prefix    | Workflow                                        | Publishes to |
-|---------------|-------------------------------------------------|--------------|
-| `python-v*`   | [`publish-python.yml`](.github/workflows/publish-python.yml)         | PyPI         |
-| `typescript-v*` | [`publish-typescript.yml`](.github/workflows/publish-typescript.yml) | npm          |
+async def main() -> None:
+    # Bring your own configured Graphiti client.
+    client = Graphiti("bolt://localhost:7687", "neo4j", "password")
+    await client.build_indices_and_constraints()  # once, per Graphiti setup
 
-Once you've run the setup script for your language of choice, you can drop the dual-prefix scheme and use the standard `v*` form if you'd rather not carry the monorepo conventions into your own repo.
+    store = GraphitiMemoryStore(client, group_id="user-123", max_search_results=5)
+
+    # Write: ingested as a Graphiti episode and extracted into the graph.
+    await store.add("Kendra prefers window seats on long-haul flights.")
+
+    # Read: hybrid search over the temporal graph.
+    for entry in await store.search("seating preference"):
+        print(entry.content)
+        print("  valid_at:", entry.metadata["valid_at"])
+
+
+asyncio.run(main())
+```
+
+### With a `MemoryManager`
+
+Once the Strands `memory` module is available in your `strands-agents` release,
+register the store with a `MemoryManager` plugin. Because `MemoryStore` is a
+structural `Protocol`, `GraphitiMemoryStore` satisfies it without any subclassing:
+
+```python
+from strands import Agent
+from strands.memory import MemoryManager  # available once released
+
+manager = MemoryManager(stores=[store])
+agent = Agent(plugins=[manager])
+```
+
+### Building the client lazily
+
+```python
+from strands_graphiti import GraphitiMemoryStore
+
+store = GraphitiMemoryStore.from_connection(
+    "bolt://localhost:7687",
+    "neo4j",
+    "password",
+    store_kwargs={"name": "kg", "group_id": "tenant-7"},
+)
+await store.client.build_indices_and_constraints()
+```
+
+## The `MemoryStore` contract
+
+`GraphitiMemoryStore` exposes the declarative identity attributes and methods of
+the Strands `MemoryStore` Protocol:
+
+| Member | Type | Notes |
+|--------|------|-------|
+| `name` | `str` | Store identifier used to target it in memory tools. |
+| `description` | `str \| None` | Included in tool descriptions. |
+| `max_search_results` | `int \| None` | Default per-search cap (falls back to Graphiti's default of 10). |
+| `writable` | `bool` | Whether the manager routes writes here. |
+| `extraction` | `bool \| ExtractionConfig \| None` | Passed through; Graphiti extracts server-side, so usually left off. |
+| `async search(query, options)` | → `list[MemoryEntry]` | Hybrid edge search; honours `max_search_results`. |
+| `async add(content, metadata)` | → backend result | Ingests one episode. |
+| `async add_messages(messages, context)` | → backend result | Ingests a message batch as one episode. |
+
+### Metadata mapping
+
+Each `MemoryEntry` from `search()` carries the matched **fact** as `content` and
+preserves Graphiti's edge fields in `metadata` (timestamps are ISO-8601 strings
+so the metadata stays JSON-safe):
+
+`uuid`, `name`, `group_id`, `source_node_uuid`, `target_node_uuid`, `episodes`,
+`created_at`, `valid_at`, `invalid_at`, `expired_at`, `score` (when reranked),
+and any edge `attributes`.
+
+## Compatibility note
+
+The Strands `MemoryStore` contract is a structural `typing.Protocol`. This
+package imports `MemoryEntry` / `SearchOptions` from `strands.memory` when that
+module is present and otherwise falls back to local, identically-shaped mirrors —
+so it works against current published `strands-agents` releases *and* future
+ones that ship the memory module, with no code change on your side.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+hatch run prepare    # format + lint + typecheck + test
+```
+
+Individual checks:
+
+```bash
+hatch run test
+hatch run lint
+hatch run typecheck
+hatch run format
+```
+
+Unit tests mock the Graphiti client entirely — they do **not** require
+`graphiti-core` or a running graph database.
 
 ## License
 
-Apache 2.0 — see [LICENSE](LICENSE) for details.
+Apache 2.0 — see [LICENSE](LICENSE). Graphiti is also Apache-2.0.
